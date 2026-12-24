@@ -216,6 +216,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if x.dtype not in [torch.float8_e4m3fn]:
             topk_weights = topk_weights.to(x.dtype)
 
+        capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
+        if capturer is not None:
+            layer_id = getattr(layer, "_ascend_routed_experts_layer_id", None)
+            if layer_id is None:
+                raise RuntimeError("W4A8 R3 capture is missing its layer ID")
+            capturer.capture(
+                layer_id=layer_id,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+
         moe_comm_method = get_forward_context().moe_comm_method
         return moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
