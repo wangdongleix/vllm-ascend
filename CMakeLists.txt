@@ -76,6 +76,36 @@ else()
     )
 endif()
 
+if(SOC_VERSION MATCHES "ascend950")
+    find_program(BISHENG_COMPILER bisheng HINTS ${ASCEND_HOME_PATH}/compiler/ccec_compiler/bin ${ASCEND_HOME_PATH}/bin)
+    if(BISHENG_COMPILER)
+        set(VLLM_ASCEND_A5_KDA_LIB "${CMAKE_CURRENT_BINARY_DIR}/libvllm_ascend_a5_kernels.so")
+        add_custom_command(
+            OUTPUT "${VLLM_ASCEND_A5_KDA_LIB}"
+            COMMAND "${BISHENG_COMPILER}"
+                -xasc --npu-arch=dav-3510 -O3 -shared -fPIC
+                -I"${ASCEND_HOME_PATH}/include"
+                -I"${ASCEND_HOME_PATH}/include/aclnn"
+                -I"${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw"
+                -I"${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/impl"
+                -I"${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw/interface"
+                -L"${ASCEND_HOME_PATH}/lib64" -lascendcl
+                "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels_a5/kimi_p10_v4_fused_gate_kda.cpp"
+                -o "${VLLM_ASCEND_A5_KDA_LIB}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels_a5/kimi_p10_v4_fused_gate_kda.cpp"
+            COMMENT "Building Ascend 950DT Kimi P10-V4 fused gate KDA kernel"
+        )
+        add_custom_target(vllm_ascend_a5_kernels_build ALL DEPENDS "${VLLM_ASCEND_A5_KDA_LIB}")
+        add_library(vllm_ascend_a5_kernels SHARED IMPORTED)
+        set_target_properties(vllm_ascend_a5_kernels PROPERTIES IMPORTED_LOCATION "${VLLM_ASCEND_A5_KDA_LIB}")
+        add_dependencies(vllm_ascend_a5_kernels vllm_ascend_a5_kernels_build)
+        set(VLLM_ASCEND_HAS_A5_KDA_KERNEL ON)
+    else()
+        message(WARNING "bisheng compiler not found for ascend950; skipping Kimi P10-V4 fused gate KDA kernel")
+        set(VLLM_ASCEND_HAS_A5_KDA_KERNEL OFF)
+    endif()
+endif()
+
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")
 
 if(SOC_VERSION MATCHES "ascend310p.*")
@@ -176,11 +206,21 @@ set(VLLM_ASCEND_C_COMMON_LIBS
 )
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
-  target_link_libraries(
-    vllm_ascend_C
-    PUBLIC
-    ${VLLM_ASCEND_C_COMMON_LIBS}
-  )
+  if(VLLM_ASCEND_HAS_A5_KDA_KERNEL)
+    target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ASCEND950_KDA_P10_V4)
+    target_link_libraries(
+      vllm_ascend_C
+      PUBLIC
+      vllm_ascend_a5_kernels
+      ${VLLM_ASCEND_C_COMMON_LIBS}
+    )
+  else()
+    target_link_libraries(
+      vllm_ascend_C
+      PUBLIC
+      ${VLLM_ASCEND_C_COMMON_LIBS}
+    )
+  endif()
 else()
   target_link_libraries(
     vllm_ascend_C
@@ -194,6 +234,9 @@ target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGI
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+  if(VLLM_ASCEND_HAS_A5_KDA_KERNEL)
+    install(FILES "${VLLM_ASCEND_A5_KDA_LIB}" DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+  endif()
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()

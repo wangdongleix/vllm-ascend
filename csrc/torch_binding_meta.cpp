@@ -44,6 +44,27 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
     return (value + c10::SymInt(divisor - 1)) / c10::SymInt(divisor);
 }
 
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+at::Tensor kimi_fused_gate_kda_recurrent_meta(
+    const at::Tensor &q,
+    const at::Tensor &k,
+    const at::Tensor &v,
+    const at::Tensor &raw_gate,
+    const at::Tensor &beta,
+    const at::Tensor &a_log,
+    const c10::optional<at::Tensor> &dt_bias,
+    at::Tensor &recurrent_state,
+    const at::Tensor &cu_seqlens,
+    const at::Tensor &ssm_state_indices,
+    double scale,
+    bool has_init_state,
+    bool write_final_state,
+    bool use_lower_bound,
+    double lower_bound) {
+    return at::empty_like(v);
+}
+#endif
+
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 at::Tensor bgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
                         int64_t slice_offset, int64_t slice_size) {
@@ -1957,6 +1978,27 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print", &vllm_ascend::meta::device_print_meta);
     // launch host print from device for tensors
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+at::Tensor kimi_fused_gate_kda_recurrent_meta(
+    const at::Tensor &q,
+    const at::Tensor &k,
+    const at::Tensor &v,
+    const at::Tensor &raw_gate,
+    const at::Tensor &beta,
+    const at::Tensor &a_log,
+    const c10::optional<at::Tensor> &dt_bias,
+    at::Tensor &recurrent_state,
+    const at::Tensor &cu_seqlens,
+    const at::Tensor &ssm_state_indices,
+    double scale,
+    bool has_init_state,
+    bool write_final_state,
+    bool use_lower_bound,
+    double lower_bound) {
+    return at::empty_like(v);
+}
+#endif
+
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
     // Bgmv expand
@@ -2038,6 +2080,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
      // store_kv_block
     ops.impl("store_kv_block_pre", &vllm_ascend::meta::store_kv_block_metadata);
     ops.impl("store_kv_block", &vllm_ascend::meta::store_kv_block);
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+    ops.impl("kimi_fused_gate_kda_recurrent", &vllm_ascend::meta::kimi_fused_gate_kda_recurrent_meta);
+#endif
 }
 }
 #endif

@@ -2367,6 +2367,105 @@ std::vector<int64_t> get_npu_storage_shape(const at::Tensor& tensor)
 }
 
 
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+at::Tensor kimi_fused_gate_kda_recurrent(
+    const at::Tensor &q,
+    const at::Tensor &k,
+    const at::Tensor &v,
+    const at::Tensor &raw_gate,
+    const at::Tensor &beta,
+    const at::Tensor &a_log,
+    const c10::optional<at::Tensor> &dt_bias,
+    at::Tensor &recurrent_state,
+    const at::Tensor &cu_seqlens,
+    const at::Tensor &ssm_state_indices,
+    double scale,
+    bool has_init_state,
+    bool write_final_state,
+    bool use_lower_bound,
+    double lower_bound)
+{
+    const c10_npu::OptionalNPUGuard device_guard(q.device());
+    TORCH_CHECK(q.dim() == 4 && q.size(0) == 1 && q.size(3) == 128,
+                "kimi_fused_gate_kda_recurrent: q must have shape [1, T, H, 128]");
+    const int64_t H = q.size(2);
+    TORCH_CHECK(H == 6 || H == 12 || H == 24,
+                "kimi_fused_gate_kda_recurrent: H must be 6, 12, or 24, got ", H);
+    TORCH_CHECK(k.sizes() == q.sizes() && v.sizes() == q.sizes() && raw_gate.sizes() == q.sizes(),
+                "kimi_fused_gate_kda_recurrent: q, k, v, raw_gate shapes must match");
+    TORCH_CHECK(q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
+                    v.scalar_type() == at::kBFloat16 && raw_gate.scalar_type() == at::kBFloat16,
+                "kimi_fused_gate_kda_recurrent: q, k, v, raw_gate must be bfloat16");
+    TORCH_CHECK(beta.scalar_type() == at::kFloat, "kimi_fused_gate_kda_recurrent: beta must be float32");
+    TORCH_CHECK(recurrent_state.scalar_type() == at::kFloat && recurrent_state.is_contiguous(),
+                "kimi_fused_gate_kda_recurrent: recurrent_state must be contiguous float32");
+    TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.numel() >= 2,
+                "kimi_fused_gate_kda_recurrent: cu_seqlens must be 1D with length >= 2");
+
+    at::Tensor q_c = q.contiguous();
+    at::Tensor k_c = k.contiguous();
+    at::Tensor v_c = v.contiguous();
+    at::Tensor rg_c = raw_gate.contiguous();
+    at::Tensor b_c = beta.contiguous();
+    at::Tensor al_c =
+        (a_log.scalar_type() == at::kFloat || a_log.scalar_type() == at::kBFloat16)
+            ? a_log.contiguous()
+            : a_log.to(at::kFloat).contiguous();
+    at::Tensor cu_c = cu_seqlens.to(q_c.device(), at::kInt).contiguous();
+    at::Tensor ids_c = ssm_state_indices.dim() == 1 ? ssm_state_indices.unsqueeze(1) : ssm_state_indices;
+    ids_c = ids_c.to(q_c.device(), at::kLong).contiguous();
+
+    const int64_t N = cu_c.numel() - 1;
+    TORCH_CHECK(N > 0 && N <= 256 && ids_c.size(0) == N,
+                "kimi_fused_gate_kda_recurrent: expected 0 < N <= 256 and ids.size(0) == N");
+
+    int flags = 0;
+    void *dt_bias_ptr = nullptr;
+    at::Tensor db_c;
+    if (dt_bias.has_value()) {
+        db_c = (dt_bias->scalar_type() == at::kFloat || dt_bias->scalar_type() == at::kBFloat16)
+                   ? dt_bias->contiguous()
+                   : dt_bias->to(at::kFloat).contiguous();
+        flags |= 1;
+        if (db_c.scalar_type() == at::kBFloat16) {
+            flags |= 8;
+        }
+        dt_bias_ptr = db_c.data_ptr();
+    }
+    if (use_lower_bound) {
+        flags |= 2;
+    }
+    if (al_c.scalar_type() == at::kBFloat16) {
+        flags |= 4;
+    }
+
+    at::Tensor out = at::empty_like(v_c);
+    void *stream = c10_npu::getCurrentNPUStream().stream();
+    kimi_p10_v4_fused_gate_kda_recurrent_fwd(
+        q_c.data_ptr(),
+        k_c.data_ptr(),
+        v_c.data_ptr(),
+        rg_c.data_ptr(),
+        b_c.data_ptr(),
+        al_c.data_ptr(),
+        dt_bias_ptr,
+        recurrent_state.data_ptr(),
+        cu_c.data_ptr(),
+        ids_c.data_ptr(),
+        out.data_ptr(),
+        static_cast<int>(N),
+        static_cast<int>(H),
+        static_cast<int>(ids_c.stride(0)),
+        has_init_state ? 1 : 0,
+        write_final_state ? 1 : 0,
+        flags,
+        static_cast<float>(lower_bound),
+        static_cast<float>(scale),
+        stream);
+    return out;
+}
+#endif
+
 } // namespace vllm_ascend
 
 #ifdef ASCEND_PLATFORM_310P
@@ -3140,5 +3239,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_sparse_attention_score", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_attention_score);
+
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+    ops.def(
+        "kimi_fused_gate_kda_recurrent("
+        "Tensor q, Tensor k, Tensor v, Tensor raw_gate, Tensor beta, "
+        "Tensor a_log, Tensor? dt_bias, Tensor(a!) recurrent_state, "
+        "Tensor cu_seqlens, Tensor ssm_state_indices, "
+        "float scale, bool has_init_state=True, bool write_final_state=True, "
+        "bool use_lower_bound=False, float lower_bound=-5.0) -> Tensor"
+    );
+    ops.impl("kimi_fused_gate_kda_recurrent", torch::kPrivateUse1,
+             &vllm_ascend::kimi_fused_gate_kda_recurrent);
+#endif
 }
 #endif

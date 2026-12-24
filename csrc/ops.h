@@ -123,3 +123,27 @@ namespace vllm_ascend {
         const uint32_t block_dim
     );
 }
+
+#ifdef VLLM_ENABLE_ASCEND950_KDA_P10_V4
+extern "C" void kimi_p10_v4_fused_gate_kda_recurrent_fwd(
+    void* q_bf16,
+    void* k_bf16,
+    void* v_bf16,
+    void* raw_g_bf16,
+    void* beta_fp32,
+    void* a_log_ptr,
+    void* dt_bias_ptr,
+    void* state_fp32,
+    void* cu_seqlens_i32,
+    void* ssm_state_indices_i64,
+    void* out_bf16,
+    int N,
+    int H,
+    int stride_ids_seq,
+    int has_init_state,
+    int write_final_state,
+    int flags,
+    float lower_bound,
+    float scale,
+    void* stream);
+#endif

@@ -104,6 +104,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Enable fused Ascend C gate+L2Norm+KDA recurrent kernel (P10-V4) on Ascend 950DT (default: True).
+    "VLLM_ASCEND_ENABLE_KIMI_P10_V4": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_KIMI_P10_V4", "1"))),
 }
 
 # end-env-vars-definition
