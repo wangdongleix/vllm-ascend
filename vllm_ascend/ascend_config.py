@@ -665,6 +665,10 @@ class AscendConfig:
     model_config = ConfigDict(extra="forbid")
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
+    # Optional training-aligned projections for Kimi rollouts.
+    kimi_training_backend: Literal["fsdpturbo", "megatron"] | None = None
+    kimi_training_causal_conv1d: bool = False
+    kimi_kda_oproj_fp32_reduce: bool = False
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True

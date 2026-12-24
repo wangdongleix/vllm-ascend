@@ -6,6 +6,7 @@ from functools import wraps
 from os import getenv
 
 import torch
+import torch.nn.functional as F
 import torch_npu
 from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -30,6 +32,7 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -97,6 +100,21 @@ def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
             if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
                 return fast_concat(qkv, beta)
     return torch.cat((qkv, beta), dim=-1)
+
+
+class _KimiTrainingInputMethod(UnquantizedLinearMethod):
+    """Compute the actor's separate projections using vLLM's existing TP shards."""
+
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        weights = layer.weight.split(layer.output_partition_sizes, dim=0)
+        return torch.cat([F.linear(x, weight) for weight in weights], dim=-1)
+
+
+class _KimiTrainingOutputMethod(UnquantizedLinearMethod):
+    """Keep the local KDA output in FP32 for vLLM's TP or SP reduction."""
+
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return F.linear(x.float(), layer.weight.float())
 
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
@@ -450,6 +468,33 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
+        self.use_training_causal_conv1d = False
+        self.kda_oproj_fp32_reduce = False
+        options = getattr(vllm_config, "additional_config", None) or {}
+        if any(
+            k in options for k in ("kimi_training_backend", "kimi_training_causal_conv1d", "kimi_kda_oproj_fp32_reduce")
+        ):
+            self._init_training_projections(quant_config)
+
+    def _init_training_projections(self, quant_config) -> None:
+        """Configure explicitly requested actor projections on ordinary TP ranks."""
+        ascend_config = get_ascend_config()
+        self.training_backend = ascend_config.kimi_training_backend
+        self.use_training_causal_conv1d = ascend_config.kimi_training_causal_conv1d
+        if not (self.training_backend or self.use_training_causal_conv1d or ascend_config.kimi_kda_oproj_fp32_reduce):
+            return
+        if self.pcp_size > 1 or self.qkv_layout is not None:
+            raise ValueError("Kimi training projections require standard tensor parallelism")
+        if self.training_backend is not None and quant_config is None:
+            self.in_proj_qkvgfab.quant_method = _KimiTrainingInputMethod()
+        if ascend_config.kimi_kda_oproj_fp32_reduce:
+            if quant_config is not None:
+                raise ValueError("KDA FP32 output reduction requires unquantized weights")
+            self.kda_oproj_fp32_reduce = True
+            self.o_proj.quant_method = _KimiTrainingOutputMethod()
+            if getattr(self.o_proj, "custom_op", None) is not None:
+                self.o_proj.custom_op.update_attrs()
+
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
         self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
@@ -688,7 +733,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
             return self.o_proj(core_attn_out)[0]
-        return super().forward(hidden_states, positions)
+        output = super().forward(hidden_states, positions)
+        if self.kda_oproj_fp32_reduce and (self.o_proj.reduce_results or self.tp_size == 1):
+            return output.to(hidden_states.dtype)
+        return output
 
     def _run_overlapped_qkv_bfg(
         self,
@@ -801,8 +849,63 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             bias=None,
         )
 
-    @staticmethod
+    def _run_training_causal_conv1d(
+        self,
+        mixed_qkv: torch.Tensor,
+        weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cache_indices: torch.Tensor,
+        initial_state_mode: torch.Tensor | None,
+        *,
+        run_mode: int,
+    ) -> torch.Tensor:
+        """Use the actor convolution and translate only the cache interface."""
+        if self.training_backend == "fsdpturbo":
+            from fsdp_turbo.ops.causal_conv1d import causal_conv1d
+        else:
+            from mindspeed_ops.api.triton.convolution import causal_conv1d
+
+        num_sequences = query_start_loc.numel() - 1
+        history = conv_state.shape[1]
+        if cache_indices.numel() != num_sequences or history != weights.shape[0] - 1:
+            raise ValueError("Training-identical Kimi convolution cache metadata mismatch")
+        valid = (cache_indices != PAD_SLOT_ID) & (cache_indices != 0)
+        safe_indices = torch.where(valid, cache_indices, cache_indices[:1].clamp_min(0)).long()
+        active_state = conv_state[safe_indices].transpose(1, 2).contiguous()
+        if initial_state_mode is not None:
+            initial_state_mode = initial_state_mode.reshape(-1).bool()
+            active_state = torch.where(
+                (initial_state_mode & valid)[:, None, None], active_state, torch.zeros_like(active_state)
+            )
+            use_initial_state = run_mode != 0 or bool(initial_state_mode.any().item())
+        else:
+            use_initial_state = True
+        actor_state = F.pad(active_state, (1, 0))
+        single_token_decode = run_mode != 0 and mixed_qkv.shape[0] == num_sequences
+        cu_seqlens = None if single_token_decode else query_start_loc.to(mixed_qkv.device, dtype=torch.int32)
+        outputs, states = [], []
+        width = mixed_qkv.shape[-1] // 3
+        for part in range(3):
+            begin, end = part * width, (part + 1) * width
+            output, state = causal_conv1d(
+                x=mixed_qkv[:, begin:end].unsqueeze(1 if single_token_decode else 0),
+                weight=weights[:, begin:end].contiguous(),
+                initial_state=actor_state[:, begin:end].contiguous() if use_initial_state else None,
+                activation="silu",
+                cu_seqlens=cu_seqlens,
+                output_final_state=True,
+            )
+            outputs.append(output)
+            states.append(state)
+        updated = torch.cat(states, dim=1)[..., -history:].transpose(1, 2).contiguous().to(conv_state.dtype)
+        # Graph-padding rows alias the first real request and write its same value.
+        updated = torch.where(valid[:, None, None], updated, updated[:1].expand_as(updated))
+        conv_state.index_copy_(0, safe_indices, updated)
+        return torch.cat(outputs, dim=-1).squeeze(1 if single_token_decode else 0)
+
     def _run_causal_conv1d(
+        self,
         mixed_qkv: torch.Tensor,
         conv_weights_t: torch.Tensor,
         conv_state: torch.Tensor,
@@ -815,6 +918,18 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         num_accepted_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cache_indices = _normalize_causal_cache_indices(cache_indices)
+        if self.use_training_causal_conv1d:
+            if num_accepted_tokens is not None:
+                raise ValueError("Training-identical Kimi convolution does not support speculative decode")
+            return self._run_training_causal_conv1d(
+                mixed_qkv,
+                conv_weights_t,
+                conv_state,
+                query_start_loc,
+                cache_indices,
+                initial_state_mode,
+                run_mode=run_mode,
+            )
         if run_mode == 0:
             return causal_conv1d_fn(
                 mixed_qkv,
