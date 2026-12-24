@@ -104,6 +104,19 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Backup target for CaMemAllocator sleep mode.
+    # "" (default): keep original in-RAM backup behavior.
+    # "AUTO": automatically tier between local NVMe and pageable RAM by free disk capacity.
+    # "<dir>": write chunked sleep backups into the specified directory.
+    "VLLM_ASCEND_SLEEP_BACKUP_DIR": lambda: os.getenv("VLLM_ASCEND_SLEEP_BACKUP_DIR", "").strip(),
+    # Whether in-RAM CaMemAllocator sleep backups use pinned host memory (default: True).
+    "VLLM_ASCEND_SLEEP_BACKUP_PIN_MEMORY": lambda: bool(int(os.getenv("VLLM_ASCEND_SLEEP_BACKUP_PIN_MEMORY", "1"))),
+    # Local NVMe directory probed when VLLM_ASCEND_SLEEP_BACKUP_DIR=AUTO.
+    # When unset, defaults to a per-user directory under /var/tmp.
+    "VLLM_ASCEND_SLEEP_BACKUP_LOCAL_DIR": lambda: os.getenv("VLLM_ASCEND_SLEEP_BACKUP_LOCAL_DIR", "").strip(),
+    # Optional fallback backup directory when AUTO mode finds insufficient local disk space.
+    # When unset, AUTO mode falls back to in-RAM host backup.
+    "VLLM_ASCEND_SLEEP_BACKUP_FALLBACK_DIR": lambda: os.getenv("VLLM_ASCEND_SLEEP_BACKUP_FALLBACK_DIR", "").strip(),
 }
 
 # end-env-vars-definition
