@@ -270,6 +270,29 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kimi_training_config_survives_factory_validation(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "kimi_training_backend": "fsdpturbo",
+            "kimi_training_causal_conv1d": True,
+            "kimi_kda_oproj_fp32_reduce": True,
+        }
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertEqual(ascend_config.kimi_training_backend, "fsdpturbo")
+        self.assertTrue(ascend_config.kimi_training_causal_conv1d)
+        self.assertTrue(ascend_config.kimi_kda_oproj_fp32_reduce)
+        self.assertEqual(test_vllm_config.additional_config["kimi_training_backend"], "fsdpturbo")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_kimi_training_config_rejects_invalid_backend(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"kimi_training_backend": "unknown"}
+        with self.assertRaises(ValueError):
+            init_ascend_config(test_vllm_config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_oproj_recompute_scheduler_required_only_for_sharding(self, mock_fix_incompatible_config):
         for otp_size, mlp_size in ((0, 0), (1, 0), (2, 0), (8, 0), (0, 1), (1, 1), (0, 2), (1, 2)):
             with self.subTest(otp_size=otp_size, mlp_size=mlp_size):

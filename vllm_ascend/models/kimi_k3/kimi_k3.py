@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 import vllm.envs as envs
 from torch import nn
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
@@ -1016,7 +1017,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
         o_proj = self.self_attn.o_proj
         # PCP KDA owns combined TP/PCP head shards and its own reductions.
-        if isinstance(o_proj, HeadParallelRowLinear):
+        if isinstance(o_proj, HeadParallelRowLinear) or getattr(self.self_attn, "kda_oproj_fp32_reduce", False):
             return False
         if KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is not None:
             return False
@@ -1140,6 +1141,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
             hidden_states = hidden_states[: positions.shape[0]]
+        residual_dtype = hidden_states.dtype
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
             positions=positions,
@@ -1152,6 +1154,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             if num_pad_rows > 0:
                 hidden_states = pad_rows(hidden_states, num_pad_rows)
             hidden_states = sp_reduce_scatter(hidden_states)
+            if getattr(self.self_attn, "kda_oproj_fp32_reduce", False):
+                hidden_states = hidden_states.to(residual_dtype)
 
         if prefix_sum is None:
             prefix_sum = hidden_states
@@ -1738,8 +1742,68 @@ class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):
         return hidden_states
 
 
+class KimiTrainingPatchEmbed(nn.Module):
+    """Retain vision checkpoint names with the actor's FP32 patch projection."""
+
+    def __init__(self, patch_embed: nn.Module) -> None:
+        super().__init__()
+        self.input_norm = patch_embed.input_norm
+        self.proj = patch_embed.proj
+        self.pos_emb = patch_embed.pos_emb
+
+    def forward(self, x, grid_thws, *, pos_embeds=None):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            bias = self.proj.bias.float() if self.proj.bias is not None else None
+            norm_dtype = self.proj.weight.dtype if self.input_norm.input_dtype is not None else torch.float32
+            pixels = self.input_norm(x.flatten(1), norm_dtype)
+            output = F.linear(pixels.float(), self.proj.weight.flatten(1).float(), bias)
+        output = output.to(self.proj.weight.dtype)
+        return output + pos_embeds if pos_embeds is not None else self.pos_emb(output, grid_thws)
+
+
+class AscendKimiK3MultiModalProcessor(KimiK3MultiModalProcessor):
+    def _call_hf_processor(self, hf_data, hf_kwargs):
+        # The Kimi HF processor does not forward image resize kwargs.
+        # Reject them rather than silently producing a different feature grid.
+        resize_keys = {
+            "size",
+            "do_resize",
+            "crop_size",
+            "do_center_crop",
+            "min_pixels",
+            "max_pixels",
+            "min_patches",
+            "max_patches",
+            "patch_size",
+            "merge_kernel_size",
+            "in_patch_limit",
+            "patch_limit_on_one_side",
+            "fixed_output_tokens",
+        }
+        unsupported = resize_keys.intersection(hf_kwargs)
+        if hf_kwargs.get("images_kwargs"):
+            unsupported.add("images_kwargs")
+        if unsupported:
+            raise TypeError(f"Kimi vLLM does not support image preprocessing overrides: {sorted(unsupported)}")
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
+    def _get_mm_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        updates = super()._get_mm_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
+        # Also accept HF media blocks with one pad or all image tokens already expanded.
+        pad = self.info.media_token_id
+        for targets in updates.get("image", []):
+            (update,) = targets
+            full = update.content.full
+            count = full.count(pad)
+            if count > 1:
+                first = full.index(pad)
+                targets.append(update.with_target(full[: first + 1] + full[first + count :]))
+            targets.append(update.with_target(full))
+        return updates
+
+
 @MULTIMODAL_REGISTRY.register_processor(
-    KimiK3MultiModalProcessor,
+    AscendKimiK3MultiModalProcessor,
     info=KimiK3ProcessingInfo,
     dummy_inputs=KimiK3DummyInputsBuilder,
 )
@@ -1775,9 +1839,14 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
         self.device = current_platform.current_device()
         vision_quant_config = self._maybe_ignore_quant_config(self.quant_config)
 
+        vision_config = self.config.vision_config
+        training_backend = get_ascend_config().kimi_training_backend
+        if training_backend is not None:
+            vision_config = copy(vision_config)
+            vision_config.pos_emb_interpolation_mode = "bicubic"
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_tower = MoonViT3dPretrainedModel(
-                self.config.vision_config,
+                vision_config,
                 quant_config=vision_quant_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
@@ -1792,6 +1861,8 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
             input_norm = build_kimi_pixel_norm(model_config, self.vision_tower)
             if input_norm is not None:
                 self.vision_tower.patch_embed.input_norm = input_norm
+            if training_backend is not None and vision_quant_config is None:
+                self.vision_tower.patch_embed = KimiTrainingPatchEmbed(self.vision_tower.patch_embed)
 
             self.mm_projector = AscendKimiK3MultiModalProjector(
                 self.config.vision_config,
