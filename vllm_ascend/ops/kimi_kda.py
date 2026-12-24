@@ -22,15 +22,15 @@ surface while routing prefill through the Kimi AscendC kernels and decode
 through the recurrent KDA AscendC kernel.
 """
 
+import os
 from collections.abc import Callable
 from functools import partial, wraps
-import os
 
 import torch
 import torch_npu
 from einops import rearrange
-from vllm.config import VllmConfig
 from torch.nn import functional as F
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pcp_group,
     get_tensor_model_parallel_rank,
@@ -56,6 +56,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend import envs
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.ops.kimi_kda_state import kimi_kda_state_shape
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
@@ -556,6 +557,59 @@ class AscendKimiGatedDeltaNetAttention(KimiGatedDeltaNetAttention):
         )
         return gate.unsqueeze(0)
 
+    def _try_run_fused_gate_kda_p10_v4(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        raw_gate: torch.Tensor,
+        beta: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        cu_seqlens: torch.Tensor | tuple[int, ...] | list[int],
+        state_indices: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Dispatch to the Ascend 950DT P10-V4 fused gate+L2Norm+KDA kernel when available."""
+        if not envs.VLLM_ASCEND_ENABLE_KIMI_P10_V4:
+            return None
+        op = getattr(torch.ops._C_ascend, "kimi_fused_gate_kda_recurrent", None)
+        if op is None:
+            return None
+        if (
+            q.ndim != 4
+            or q.shape[0] != 1
+            or q.shape[2] not in (6, 12, 24)
+            or q.shape[3] != 128
+            or q.dtype != torch.bfloat16
+            or raw_gate.dtype != torch.bfloat16
+            or beta.dtype != torch.float32
+            or recurrent_state.dtype != torch.float32
+        ):
+            return None
+        cu_tensor = (
+            cu_seqlens.to(device=q.device, dtype=torch.int32).contiguous()
+            if isinstance(cu_seqlens, torch.Tensor)
+            else torch.tensor(cu_seqlens, device=q.device, dtype=torch.int32)
+        )
+        if cu_tensor.numel() < 2 or cu_tensor.numel() - 1 > 256:
+            return None
+        return op(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            raw_gate.contiguous(),
+            beta.contiguous(),
+            self.A_log.reshape(-1).contiguous(),
+            self.dt_bias.contiguous() if self.dt_bias is not None else None,
+            recurrent_state,
+            cu_tensor,
+            state_indices.to(device=q.device, dtype=torch.int64).contiguous(),
+            float(self.head_dim**-0.5),
+            True,
+            True,
+            self.gate_lower_bound is not None,
+            float(self.gate_lower_bound if self.gate_lower_bound is not None else -5.0),
+        )
+
     def _run_partition_invariant_recurrent(
         self,
         q: torch.Tensor,
@@ -571,6 +625,19 @@ class AscendKimiGatedDeltaNetAttention(KimiGatedDeltaNetAttention):
             fused_kda_gate as training_fused_kda_gate,
         )
         from vllm.third_party.flash_linear_attention.ops.kda import fused_recurrent_kda
+
+        p10_out = self._try_run_fused_gate_kda_p10_v4(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            cu_seqlens,
+            state_indices,
+        )
+        if p10_out is not None:
+            return p10_out
 
         effective_gate = training_fused_kda_gate(
             raw_gate,
@@ -625,6 +692,20 @@ class AscendKimiGatedDeltaNetAttention(KimiGatedDeltaNetAttention):
                 cu_seqlens,
                 state_indices,
             )
+
+        if num_accepted_tokens is None:
+            p10_out = self._try_run_fused_gate_kda_p10_v4(
+                q,
+                k,
+                v,
+                raw_gate,
+                beta,
+                recurrent_state,
+                cu_seqlens,
+                state_indices,
+            )
+            if p10_out is not None:
+                return p10_out
 
         out = torch.ops._C_ascend.recurrent_kda(
             q.contiguous(),
