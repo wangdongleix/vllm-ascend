@@ -1787,19 +1787,29 @@ class AscendKimiK3MultiModalProcessor(KimiK3MultiModalProcessor):
             raise TypeError(f"Kimi vLLM does not support image preprocessing overrides: {sorted(unsupported)}")
         return super()._call_hf_processor(hf_data, hf_kwargs)
 
-    def _get_mm_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
-        updates = super()._get_mm_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        # Also accept HF media blocks with one pad or all image tokens already expanded.
+    def _apply_prompt_updates(self, token_ids, mm_prompt_updates):
         pad = self.info.media_token_id
-        for targets in updates.get("image", []):
-            (update,) = targets
+        if pad not in token_ids:
+            return super()._apply_prompt_updates(token_ids, mm_prompt_updates)
+
+        # vLLM tries alternatives in order, so a later native placeholder can
+        # hide an earlier HF block. Bind each image to its earliest match.
+        images = []
+        start = 0
+        for (update,) in mm_prompt_updates.get("image", []):
             full = update.content.full
+            targets = [update, update.with_target(full)]
             count = full.count(pad)
             if count > 1:
                 first = full.index(pad)
                 targets.append(update.with_target(full[: first + 1] + full[first + count :]))
-            targets.append(update.with_target(full))
-        return updates
+            matches = (next(target.iter_token_matches(token_ids, start_idx=start), None) for target in targets)
+            match = min(filter(None, matches), default=None)
+            if match is not None:
+                targets = [update.with_target(token_ids[match.start_idx : match.end_idx])]
+                start = match.end_idx
+            images.append(targets)
+        return super()._apply_prompt_updates(token_ids, {**mm_prompt_updates, "image": images})
 
 
 @MULTIMODAL_REGISTRY.register_processor(

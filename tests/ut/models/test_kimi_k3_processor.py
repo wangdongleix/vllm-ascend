@@ -24,7 +24,6 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from vllm.models.kimi_k3.common.mm_preprocess import navit_resize_image
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems, MultiModalDataParser
-from vllm.multimodal.processing.processor import _apply_token_matches_with_placeholders
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3MultiModalProcessor
 
@@ -62,11 +61,23 @@ def processor():
 
 
 @pytest.mark.parametrize(
-    "count,prompt_format",
-    [(0, "native"), (1, "native"), (1, "hf"), (2, "native"), (2, "hf"), (1, "expanded"), (2, "expanded")],
+    "formats",
+    [
+        (),
+        ("native",),
+        ("hf",),
+        ("expanded",),
+        ("native", "native"),
+        ("hf", "hf"),
+        ("expanded", "expanded"),
+        ("hf", "native"),
+        ("native", "hf"),
+        ("expanded", "native"),
+    ],
 )
-def test_native_prompt_updates_accept_raw_or_checkpoint_media_blocks(processor, prompt_format, count):
+def test_native_prompt_updates_accept_raw_or_checkpoint_media_blocks(processor, formats):
     tokenizer = processor.info.get_tokenizer()
+    count = len(formats)
     images = [Image.new("RGB", size) for size in [(56, 28), (28, 28)][:count]]
 
     def make_image_prompt(width, height, pads=1):
@@ -76,19 +87,14 @@ def test_native_prompt_updates_accept_raw_or_checkpoint_media_blocks(processor, 
     updates = processor._get_mm_prompt_updates(items, {}, {})
     prompt = "".join(
         "<|kimi_image_placeholder|>"
-        if prompt_format == "native"
-        else make_image_prompt(*image.size, pads=(2, 1)[index] if prompt_format == "expanded" else 1)
+        if formats[index] == "native"
+        else make_image_prompt(*image.size, pads=(2, 1)[index] if formats[index] == "expanded" else 1)
         for index, image in enumerate(images)
     )
     original = tokenizer.encode(prompt + " image", add_special_tokens=False)
     expected = [token for targets in updates["image"] for token in targets[0].content.full] + [1]
-    result, matches, placeholders = _apply_token_matches_with_placeholders(original, updates)
-    expected_matches = [0 if prompt_format == "native" else 1] * count
-    if prompt_format == "expanded":
-        expected_matches = [2, 1][:count]
-        assert result == original
-    assert matches == {"image": expected_matches}
-    assert [int(item.is_embed.sum()) for item in placeholders["image"]] == [2, 1][:count]
+    result, placeholders = processor._apply_prompt_updates(original, updates)
+    assert [int(item.is_embed.sum()) for item in placeholders.get("image", [])] == [2, 1][:count]
     assert result == expected
     assert result.count(processor.info.media_token_id) == (0, 2, 3)[count]
     assert original == tokenizer.encode(prompt + " image", add_special_tokens=False)
