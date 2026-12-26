@@ -6,9 +6,15 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
+from PIL import Image
 from safetensors.torch import save_file
+from tokenizers import Tokenizer, models, pre_tokenizers
 from torch import nn
-from vllm.config import CUDAGraphMode
+from transformers import PreTrainedTokenizerFast
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.model_executor.models.kimi_k25_vit import MoonVision3dPatchEmbed
+from vllm.models.kimi_k3.common.mm_preprocess import navit_resize_image
+from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems, MultiModalDataParser
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
@@ -25,6 +31,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3_dspark import (
     AscendK3DSparkForCausalLM,
     AscendK3DSparkModel,
 )
+from vllm_ascend.ops.kimi_pixel_norm import KimiPixelNormLut
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -959,6 +966,89 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
         inputs_embeds=torch.tensor([[1.0]]),
     )
     torch.testing.assert_close(raw_aux[0], expected_raw)
+
+
+_NATIVE_IMAGE = "<|kimi_image_placeholder|>"
+_PAD = "<|media_pad|>"
+_FIRST_IMAGE = "<|media_begin|>image 56x28<|media_content|><|media_pad|><|media_end|>"
+_SECOND_IMAGE = "<|media_begin|>image 28x28<|media_content|><|media_pad|><|media_end|>"
+_EXPANDED_IMAGE = _FIRST_IMAGE.replace(_PAD, _PAD * 2)
+
+
+@pytest.fixture
+def kimi_processor():
+    backend = Tokenizer(models.WordLevel({"<unk>": 0, "image": 1, "56x28": 2, "28x28": 3}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=[_NATIVE_IMAGE, "<|media_begin|>", "<|media_content|>", _PAD, "<|media_end|>"],
+    )
+
+    def feature_count(media):
+        return navit_resize_image(*media["image"].size, 14, 2, 64, 8, None)["num_tokens"]
+
+    info = SimpleNamespace(
+        ctx=SimpleNamespace(tokenizer=tokenizer, call_hf_processor=lambda proc, data, kwargs: (data, kwargs)),
+        media_token_id=tokenizer.convert_tokens_to_ids(_PAD),
+        media_token=_PAD,
+        get_hf_config=lambda: SimpleNamespace(image_placeholder=_NATIVE_IMAGE),
+        get_tokenizer=lambda: tokenizer,
+        get_data_parser=MultiModalDataParser,
+        get_hf_processor=lambda **kwargs: None,
+        media_tokens_calculator=feature_count,
+    )
+    return kimi_k3.AscendKimiK3MultiModalProcessor(info, dummy_inputs=None)
+
+
+@pytest.mark.parametrize("first", [_NATIVE_IMAGE, _FIRST_IMAGE, _EXPANDED_IMAGE])
+@pytest.mark.parametrize("second", [_NATIVE_IMAGE, _SECOND_IMAGE])
+def test_kimi_image_blocks_expand_in_prompt_order(kimi_processor, first, second):
+    # A compact HF block must be matched before a later native placeholder.
+    images = [Image.new("RGB", (56, 28)), Image.new("RGB", (28, 28))]
+    updates = kimi_processor._get_mm_prompt_updates(MultiModalDataItems(image=ImageProcessorItems(images)), {}, {})
+    encode = kimi_processor.info.get_tokenizer().encode
+    tokens = encode(first + " image " + second, add_special_tokens=False)
+    result, slots = kimi_processor._apply_prompt_updates(tokens, updates)
+    assert result == encode(_EXPANDED_IMAGE + " image " + _SECOND_IMAGE, add_special_tokens=False)
+    assert [slot.is_embed.sum().item() for slot in slots["image"]] == [2, 1]
+
+
+def test_kimi_processor_preserves_framework_options_and_rejects_resize(kimi_processor):
+    data = {"images": [Image.new("RGB", (56, 28))]}
+    kwargs = {"images_kwargs": {}, "return_tensors": "pt", "padding": False}
+    assert kimi_processor._call_hf_processor(data, kwargs) == (data, kwargs)
+    for override in ({"images_kwargs": {"size": 28}}, {"size": 28}, {"in_patch_limit": 16}):
+        with pytest.raises(TypeError, match="does not support image preprocessing overrides"):
+            kimi_processor._call_hf_processor(data, override)
+
+
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("device_normalize", [False, True])
+def test_patch_projection_matches_actor_fp32_linear_and_retains_names(monkeypatch, use_bias, device_normalize):
+    with set_current_vllm_config(VllmConfig()):
+        original = MoonVision3dPatchEmbed(
+            out_dim=4, patch_size=2, pos_emb_height=1, pos_emb_width=5, patch_embed_proj_bias=use_bias
+        ).to(torch.bfloat16)
+    x = torch.randn(5, 3, 2, 2)
+    pixels = x.flatten(1)
+    if device_normalize:
+        lut = (torch.arange(256) / 127.5 - 1).unsqueeze(1).expand(-1, 3)
+        original.input_norm = KimiPixelNormLut(lut, dtype=original.proj.weight.dtype, device=x.device)
+        monkeypatch.setattr(
+            torch.ops.vllm, "kimi_pixel_norm_lut", lambda raw, table, cores: table[raw.long()], raising=False
+        )
+        x = torch.randint(256, x.shape, dtype=torch.uint8)
+        pixels = lut[:, 0].bfloat16()[x.flatten(1).long()].float()
+    embed = kimi_k3.KimiTrainingPatchEmbed(original)
+    grid = [[1, 1, 5]]
+    pos = original.pos_emb.get_pos_embeds(grid)
+    bias = original.proj.bias.float() if use_bias else None
+    expected = nn.functional.linear(pixels, original.proj.weight.flatten(1).float(), bias).to(torch.bfloat16) + pos
+    for pos_embeds in (None, pos):
+        torch.testing.assert_close(embed(x, grid, pos_embeds=pos_embeds), expected, rtol=0, atol=0)
+    assert embed.state_dict().keys() == original.state_dict().keys()
+    assert embed.proj.weight is original.proj.weight
 
 
 def test_projector_applies_optional_modelslim_rotation():
