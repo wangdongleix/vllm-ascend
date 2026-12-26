@@ -104,6 +104,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt-in Kimi K3 0-ULP train-infer parity mode on Ascend 950DT (default: False / 0% pure-inference overhead).
+    "VLLM_ASCEND_ENABLE_TRAIN_INFER_PARITY": lambda: bool(
+        int(os.getenv("VLLM_ASCEND_ENABLE_TRAIN_INFER_PARITY", "0"))
+    ),
+    # Opt-in M==1 -> M==2 selective AttnRes pad guard when train-infer parity mode is active (default: False).
+    "VLLM_ASCEND_PARITY_M1_PAD": lambda: bool(int(os.getenv("VLLM_ASCEND_PARITY_M1_PAD", "0"))),
 }
 
 # end-env-vars-definition
