@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.models.kimi_k3.nvidia.kda import _KimiGDNMergedColumnParallelLinear
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
@@ -142,6 +144,73 @@ def _make_kda_attention(*, replay_ssm: bool):
         new=fake_upstream_init,
     ):
         return AscendKimiK3DeltaAttention(config, vllm_config)
+
+
+@pytest.mark.parametrize(
+    "tp_size,reduce_results,dtype,expected",
+    [(1, True, torch.bfloat16, 1), (2, True, torch.bfloat16, 1 / 256), (2, False, torch.float32, 1 + 1 / 256)],
+)
+def test_kda_fp32_output_reduction(tp_size, reduce_results, dtype, expected):
+    attention = _make_kda_attention(replay_ssm=False)
+    attention.tp_size = tp_size
+    config = SimpleNamespace(
+        kimi_training_backend=None, kimi_training_causal_conv1d=False, kimi_kda_oproj_fp32_reduce=True
+    )
+    with (
+        patch("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=tp_size, rank_in_group=0)),
+        patch.object(projection_module, "get_ascend_config", return_value=config),
+    ):
+        attention.o_proj = RowParallelLinear(
+            2 * tp_size, 1, bias=False, params_dtype=torch.bfloat16, reduce_results=reduce_results
+        )
+        nn.init.ones_(attention.o_proj.weight)
+        attention._init_training_projections(None)
+
+    # Rounding the partial sum to BF16 before subtracting 1 would erase the residual.
+    with (
+        patch.object(projection_module.KimiK3DeltaAttention, "forward", lambda self, x, pos: self.o_proj(x)[0]),
+        patch("vllm.model_executor.layers.linear.tensor_model_parallel_all_reduce", lambda partial: partial - 1),
+    ):
+        output = attention._forward_projections(torch.tensor([[1, 1 / 256]], dtype=torch.bfloat16), None)
+    assert output.dtype == dtype and output.item() == expected
+
+
+def test_kda_training_projections_follow_tp_shards_on_reload():
+    attention = _make_kda_attention(replay_ssm=False)
+    tp_size, rank, hidden, padding = 8, 3, 8, 15
+    sizes = [16, 16, 16, 16, 8, 8]
+    config = SimpleNamespace(
+        kimi_training_backend="fsdpturbo", kimi_training_causal_conv1d=True, kimi_kda_oproj_fp32_reduce=False
+    )
+    with (
+        patch("vllm.distributed.parallel_state._TP", SimpleNamespace(world_size=tp_size, rank_in_group=rank)),
+        patch.object(projection_module, "get_ascend_config", return_value=config),
+    ):
+        layer = attention.in_proj_qkvgfab = _KimiGDNMergedColumnParallelLinear(
+            hidden,
+            sizes + [padding * tp_size],
+            replicated_shard_id=4,
+            tp_size=tp_size,
+            padding_size=padding,
+            bias=False,
+            params_dtype=torch.float32,
+        )
+        attention._init_training_projections(None)
+    assert attention.use_training_causal_conv1d
+    pointer = layer.weight.data_ptr()
+    for version in (0, 1):
+        expected = []
+        for shard, rows in enumerate(sizes):
+            source = torch.arange(rows * hidden, dtype=torch.float32).view(rows, hidden) + version * 1000 + shard * 100
+            expected.append((source if shard == 4 else source.chunk(tp_size)[rank]).clone())
+            layer.weight.weight_loader(layer.weight, source, shard)
+            source.zero_()  # Reuse the IPC buffer before the next forward.
+        expected.append(torch.zeros(padding, hidden))
+        assert layer.weight.data_ptr() == pointer
+        with patch.object(projection_module.F, "linear", wraps=nn.functional.linear) as linear:
+            output, _ = layer(torch.eye(hidden))
+        assert [call.args[1].shape[0] for call in linear.call_args_list] == [part.shape[0] for part in expected]
+        torch.testing.assert_close(output, torch.cat(expected).T, rtol=0, atol=0)
 
 
 def test_kda_output_norm_uses_checkpoint_epsilon():
